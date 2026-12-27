@@ -1,0 +1,76 @@
+name: Run tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+
+    # Runs the PR's code, so it gets a read-only token.
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Started as steps rather than as `services:` containers to pass them
+      # arguments. Scylla refuses to start on a runner without --developer-mode.
+      - name: Start the databases
+        run: |
+          docker run -d --name scylla -p 127.0.0.1:9042:9042 scylladb/scylla:2026.3.1 \
+            --smp 1 --memory 1G --overprovisioned 1 --developer-mode 1
+          docker run -d --name dynamodb -p 127.0.0.1:8001:8000 amazon/dynamodb-local:3.3.2 \
+            -jar DynamoDBLocal.jar -inMemory -sharedDb -disableTelemetry
+
+      # The latest Go release, as the services use. go.mod's go line is the
+      # oldest one a service may still be on.
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          check-latest: true
+
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+
+      - name: Check go.mod
+        run: go mod tidy -diff
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Wait for the databases
+        run: |
+          for _ in $(seq 1 60); do
+            if docker exec scylla cqlsh -e 'SELECT now() FROM system.local' >/dev/null 2>&1 &&
+              curl -s -o /dev/null http://127.0.0.1:8001; then
+              echo "The databases are up"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "The databases did not come up in five minutes"
+          docker logs scylla
+          docker logs dynamodb
+          exit 1
+
+      # Without a database the tests that need one skip; here they are
+      # required, so a skip is a failure.
+      - name: Test
+        run: |
+          set -o pipefail
+          go test -race -v ./... | tee test-output.txt
+          if grep -- '--- SKIP' test-output.txt; then
+            echo '::error::Tests were skipped; are the databases reachable?'
+            exit 1
+          fi
+
+      - name: Check for known vulnerabilities
+        uses: golang/govulncheck-action@v1
+        with:
+          go-version-input: stable
+          check-latest: true

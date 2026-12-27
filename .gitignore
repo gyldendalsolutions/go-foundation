@@ -1,0 +1,7 @@
+# Test
+*.test
+*.out
+test-output.txt
+
+.idea/
+.DS_Store

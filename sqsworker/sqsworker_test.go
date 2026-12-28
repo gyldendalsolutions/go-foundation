@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -23,6 +24,9 @@ type queue struct {
 
 	received []*sqs.ReceiveMessageInput
 	deleted  []string
+	released []string
+	// releaseFails has handing back fail for the receipts listed.
+	releaseFails []string
 }
 
 func (q *queue) ReceiveMessage(ctx context.Context, input *sqs.ReceiveMessageInput, _ ...func(*sqs.Options)) (*sqs.ReceiveMessageOutput, error) {
@@ -49,6 +53,22 @@ func (q *queue) DeleteMessage(ctx context.Context, input *sqs.DeleteMessageInput
 	}
 	q.deleted = append(q.deleted, *input.ReceiptHandle)
 	return &sqs.DeleteMessageOutput{}, nil
+}
+
+func (q *queue) ChangeMessageVisibilityBatch(ctx context.Context, input *sqs.ChangeMessageVisibilityBatchInput, _ ...func(*sqs.Options)) (*sqs.ChangeMessageVisibilityBatchOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var output sqs.ChangeMessageVisibilityBatchOutput
+	for _, entry := range input.Entries {
+		if entry.VisibilityTimeout != 0 || slices.Contains(q.releaseFails, *entry.ReceiptHandle) {
+			output.Failed = append(output.Failed, types.BatchResultErrorEntry{Id: entry.Id, Code: aws.String("ReceiptHandleIsInvalid")})
+			continue
+		}
+		q.released = append(q.released, *entry.ReceiptHandle)
+		output.Successful = append(output.Successful, types.ChangeMessageVisibilityBatchResultEntry{Id: entry.Id})
+	}
+	return &output, nil
 }
 
 func run(t *testing.T, q *queue, w Worker) {
@@ -124,5 +144,94 @@ func TestStoppingWhileWaitingToRetry(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Error("still waiting")
+	}
+}
+
+func TestTheReceiveAsked(t *testing.T) {
+	handle := func(context.Context, types.Message) error { return nil }
+	for _, tc := range []struct {
+		visibility, wait         time.Duration
+		wantVisibility, wantWait int32
+	}{
+		{time.Hour, time.Second, 3600, 1},
+		// Without them, the queue's own visibility timeout, and the longest wait.
+		{0, 0, 0, 20},
+		// Rounded up: a wait of 0 would have the worker ask again at once,
+		// and a visibility timeout of 0 would be the queue's own.
+		{500 * time.Millisecond, 10 * time.Millisecond, 1, 1},
+		{1500 * time.Millisecond, 1500 * time.Millisecond, 2, 2},
+		// SQS refuses more, and every receive would fail.
+		{13 * time.Hour, time.Minute, 43200, 20},
+	} {
+		q := &queue{}
+		run(t, q, Worker{VisibilityTimeout: tc.visibility, WaitTime: tc.wait, Handle: handle})
+		if first := q.received[0]; first.VisibilityTimeout != tc.wantVisibility || first.WaitTimeSeconds != tc.wantWait {
+			t.Errorf("%s, %s: asked %d, %d", tc.visibility, tc.wait, first.VisibilityTimeout, first.WaitTimeSeconds)
+		}
+	}
+}
+
+// outcomes records what Observe is told, by message body.
+type outcomes map[string]Outcome
+
+func (o outcomes) observe(_ context.Context, message types.Message, outcome Outcome) {
+	o[*message.Body] = outcome
+}
+
+func TestEveryOutcomeIsObserved(t *testing.T) {
+	q := &queue{batches: [][]string{{"good", "failing", "useless", "in hand", "the next"}}}
+	observed := outcomes{}
+	run(t, q, Worker{BatchSize: 10, Observe: observed.observe, Handle: func(ctx context.Context, message types.Message) error {
+		switch *message.Body {
+		case "failing":
+			return errors.New("the database is down")
+		case "useless":
+			return Discard(errors.New("not JSON"))
+		case "in hand":
+			q.stop()
+		}
+		return nil
+	}})
+	want := outcomes{"good": Handled, "failing": Failed, "useless": Discarded, "in hand": Handled, "the next": Interrupted}
+	if !reflect.DeepEqual(observed, want) {
+		t.Error(observed)
+	}
+	if len(q.released) != 0 {
+		t.Error("released without Release:", q.released)
+	}
+}
+
+func TestInterruptingAndReleasing(t *testing.T) {
+	q := &queue{batches: [][]string{{"done", "in hand", "the next", "the last"}}, releaseFails: []string{"receipt the last"}}
+	observed := outcomes{}
+	run(t, q, Worker{BatchSize: 10, MessageTimeout: time.Hour, Interrupt: true, Release: q, Observe: observed.observe,
+		Handle: func(ctx context.Context, message types.Message) error {
+			if *message.Body == "in hand" {
+				q.stop()
+				<-ctx.Done() // Cancelled with the worker, not after an hour.
+				return ctx.Err()
+			}
+			return nil
+		}})
+	if want := []string{"receipt done"}; !reflect.DeepEqual(q.deleted, want) {
+		t.Error("deleted", q.deleted)
+	}
+	if want := []string{"receipt in hand", "receipt the next"}; !reflect.DeepEqual(q.released, want) {
+		t.Error("released", q.released)
+	}
+	want := outcomes{"done": Handled, "in hand": Released, "the next": Released, "the last": Interrupted}
+	if !reflect.DeepEqual(observed, want) {
+		t.Error(observed)
+	}
+}
+
+func TestAnInterruptedMessageThatFinishesIsDeleted(t *testing.T) {
+	q := &queue{batches: [][]string{{"in hand", "the next"}}}
+	run(t, q, Worker{Interrupt: true, Release: q, BatchSize: 10, Handle: func(ctx context.Context, message types.Message) error {
+		q.stop()
+		return nil // Done before it noticed.
+	}})
+	if !reflect.DeepEqual(q.deleted, []string{"receipt in hand"}) || !reflect.DeepEqual(q.released, []string{"receipt the next"}) {
+		t.Error(q.deleted, q.released)
 	}
 }

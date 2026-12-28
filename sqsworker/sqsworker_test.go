@@ -148,16 +148,26 @@ func TestStoppingWhileWaitingToRetry(t *testing.T) {
 }
 
 func TestTheReceiveAsked(t *testing.T) {
-	q := &queue{}
-	run(t, q, Worker{VisibilityTimeout: time.Hour, WaitTime: time.Second, Handle: func(context.Context, types.Message) error { return nil }})
-	if first := q.received[0]; first.VisibilityTimeout != 3600 || first.WaitTimeSeconds != 1 {
-		t.Errorf("%+v", first)
-	}
-	// Without them, the queue's own visibility timeout.
-	q = &queue{}
-	run(t, q, Worker{Handle: func(context.Context, types.Message) error { return nil }})
-	if first := q.received[0]; first.VisibilityTimeout != 0 || first.WaitTimeSeconds != 20 {
-		t.Errorf("%+v", first)
+	handle := func(context.Context, types.Message) error { return nil }
+	for _, tc := range []struct {
+		visibility, wait         time.Duration
+		wantVisibility, wantWait int32
+	}{
+		{time.Hour, time.Second, 3600, 1},
+		// Without them, the queue's own visibility timeout, and the longest wait.
+		{0, 0, 0, 20},
+		// Rounded up: a wait of 0 would have the worker ask again at once,
+		// and a visibility timeout of 0 would be the queue's own.
+		{500 * time.Millisecond, 10 * time.Millisecond, 1, 1},
+		{1500 * time.Millisecond, 1500 * time.Millisecond, 2, 2},
+		// SQS refuses more, and every receive would fail.
+		{13 * time.Hour, time.Minute, 43200, 20},
+	} {
+		q := &queue{}
+		run(t, q, Worker{VisibilityTimeout: tc.visibility, WaitTime: tc.wait, Handle: handle})
+		if first := q.received[0]; first.VisibilityTimeout != tc.wantVisibility || first.WaitTimeSeconds != tc.wantWait {
+			t.Errorf("%s, %s: asked %d, %d", tc.visibility, tc.wait, first.VisibilityTimeout, first.WaitTimeSeconds)
+		}
 	}
 }
 

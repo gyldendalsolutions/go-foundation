@@ -15,8 +15,12 @@ import (
 )
 
 const (
-	// The longest SQS lets a receive wait for messages.
-	defaultWaitTime       = 20 * time.Second
+	// The longest SQS lets a receive wait for messages, and the longest it
+	// keeps a received message hidden.
+	maxWaitTime          = 20 * time.Second
+	maxVisibilityTimeout = 12 * time.Hour
+
+	defaultWaitTime       = maxWaitTime
 	defaultBatchSize      = 1
 	defaultMessageTimeout = time.Minute
 	// After a failed receive the next waits, longer each time.
@@ -90,8 +94,9 @@ type Worker struct {
 	// whole batch, or messages are handled twice.
 	MessageTimeout time.Duration
 	// VisibilityTimeout is how long a received message stays hidden from other
-	// receivers, asked of each receive in whole seconds, 12 hours at most; 0 is
-	// the queue's own.
+	// receivers, asked of each receive; 0 is the queue's own. SQS takes whole
+	// seconds, from 1 to 12 hours: it is rounded up to a second, and longer is
+	// 12 hours.
 	VisibilityTimeout time.Duration
 	// BatchSize is how many messages to receive at once, 10 at most; 0 is one.
 	// More is faster for messages that take little time. But the visibility
@@ -101,8 +106,10 @@ type Worker struct {
 	// AttributeNames are the message attributes to receive, "All" for every
 	// one; none by default.
 	AttributeNames []string
-	// WaitTime is how long a receive waits for a message to arrive, in whole
-	// seconds; 0 is 20 seconds, the most SQS allows. Shorter is for tests.
+	// WaitTime is how long a receive waits for a message to arrive; 0 is 20
+	// seconds, the most SQS allows, and longer is 20 seconds. It is rounded up
+	// to a second: a receive that does not wait at all, with an empty queue,
+	// would be followed by the next at once. Shorter is for tests.
 	WaitTime time.Duration
 	// Backoff is how long to wait after a first failed receive; 0 is a second.
 	Backoff time.Duration
@@ -127,19 +134,22 @@ func (w *Worker) Run(ctx context.Context) {
 	logger.Info("queue worker started", "queue_url", w.QueueURL)
 	defer logger.Info("queue worker stopped")
 
+	waitTime := seconds(logger, "WaitTime", cmp.Or(w.WaitTime, defaultWaitTime), maxWaitTime)
+	// 0, the queue's own, is left out of the request.
+	var visibilityTimeout int32
+	if w.VisibilityTimeout > 0 {
+		visibilityTimeout = seconds(logger, "VisibilityTimeout", w.VisibilityTimeout, maxVisibilityTimeout)
+	}
 	first := cmp.Or(w.Backoff, defaultBackoff)
 	backoff := first
 	for ctx.Err() == nil {
-		input := &sqs.ReceiveMessageInput{
+		received, err := w.Client.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
 			QueueUrl:              &w.QueueURL,
 			MaxNumberOfMessages:   cmp.Or(w.BatchSize, defaultBatchSize),
-			WaitTimeSeconds:       int32(cmp.Or(w.WaitTime, defaultWaitTime) / time.Second),
+			WaitTimeSeconds:       waitTime,
+			VisibilityTimeout:     visibilityTimeout,
 			MessageAttributeNames: w.AttributeNames,
-		}
-		if w.VisibilityTimeout > 0 {
-			input.VisibilityTimeout = int32(w.VisibilityTimeout / time.Second)
-		}
-		received, err := w.Client.ReceiveMessage(ctx, input)
+		})
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -247,6 +257,16 @@ func (w *Worker) observe(ctx context.Context, message types.Message, outcome Out
 	if w.Observe != nil {
 		w.Observe(context.WithoutCancel(ctx), message, outcome)
 	}
+}
+
+// seconds is a positive duration as SQS takes it: whole seconds, rounded up,
+// and no more than limit, which a longer one is said to be cut to.
+func seconds(logger *slog.Logger, name string, d, limit time.Duration) int32 {
+	if d > limit {
+		logger.Warn(name+" is longer than SQS allows; using the longest", "asked", d.String(), "using", limit.String())
+		d = limit
+	}
+	return int32((d + time.Second - 1) / time.Second)
 }
 
 func (w *Worker) logger() *slog.Logger {
